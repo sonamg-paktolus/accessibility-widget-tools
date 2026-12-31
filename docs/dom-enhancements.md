@@ -24,7 +24,7 @@ Generated values are marked in the page with `data-a11y-fixed` (for example `dat
 - everything that was fixed, with the values marked *Review*
 - everything that still needs a theme or content fix
 
-Pages are added to the report automatically whenever a logged-in editor browses the site, at most once every 10 minutes per page. If a page already has a full scan, browsing it only updates its "Last browsed" date; scan it again to refresh the findings. Nothing is printed to the console.
+Pages are added to the report automatically whenever a logged-in editor browses the site, at most once every 10 minutes per page. Nothing is printed to the console.
 
 ### In any theme (without the plugin)
 Copy the file into the theme and enqueue it in `functions.php`:
@@ -158,14 +158,10 @@ You can also add any URL on the same site. Developers can change the list with t
 **How each page is scanned:**
 1. The page loads in a hidden same-origin iframe, at desktop width (1280 px) or mobile width (390 px).
    - The admin bar is hidden.
-   - The visitor widget is not loaded, so your own saved preferences (contrast, text size) can't affect the results. The widget itself is therefore not scanned.
-   - The scan stops with an error if the address redirects to another page or returns an unexpected HTTP status. A failed scan never replaces the last good result.
-   - The scanner scrolls through the page and waits for images, fonts and page changes, for about 10 seconds at most.
    - The enhancer waits instead of starting automatically. Scan mode is switched on by `?pk_a11y_scan=1` and only works for administrators.
 2. axe-core 4.14 (bundled, MPL-2.0) runs on the **original markup**.
-3. The enhancer starts and axe runs again. In **Report only** mode this step is skipped and nothing is listed as fixed.
-4. The enhancer's own manual-work list is collected, without problems axe already reports for the same element.
-5. Checks axe could not decide (e.g. text over an image) are listed under **Needs manual check** and are not counted as problems.
+3. The enhancer starts and axe runs again.
+4. The enhancer's own manual-work list is collected.
 
 **What is saved.** Results go in the `pk_a11y_scan_results` option (not autoloaded, up to 300 entries). Before saving:
 - `value` attributes, URL query strings and `mailto:`/`tel:` addresses are redacted in the browser
