@@ -11,6 +11,30 @@
 	const t = C.i18n;
 	const IMPACTS = ['critical', 'serious', 'moderate', 'minor'];
 	const VIEWPORTS = { desktop: [1280, 900], mobile: [390, 844] };
+	const SETTLE_MAX = 10000; // Longest time to wait for lazy content, per page.
+	// Enhancer findings that describe the same problem as an axe-core rule (prefix match, for the same element).
+	const NAME_IDS = ['control-name-missing', 'carousel-control-name', 'img-alt-empty-in-control', 'img-alt-missing'];
+	const SAME_PROBLEM = {
+		'image-alt': ['img-alt-missing'],
+		'role-img-alt': ['role-img-name-missing'],
+		'svg-img-alt': ['role-img-name-missing'],
+		'area-alt': ['area-alt-missing'],
+		'input-image-alt': ['input-image-alt-missing', 'control-name-missing'],
+		'button-name': NAME_IDS,
+		'link-name': NAME_IDS,
+		'input-button-name': NAME_IDS,
+		'aria-command-name': NAME_IDS,
+		'aria-toggle-field-name': ['control-name-missing', 'field-label-missing'],
+		'aria-input-field-name': ['control-name-missing', 'field-label-missing'],
+		'label': ['field-label-missing', 'label-not-associated'],
+		'select-name': ['field-label-missing', 'label-not-associated'],
+		'frame-title': ['frame-title-missing'],
+		'html-has-lang': ['html-lang-missing'],
+		'aria-hidden-focus': ['aria-hidden-focusable'],
+		'scrollable-region-focusable': ['scrollable-region-focusable'],
+		'aria-required-attr': ['aria-checked-missing'],
+		'aria-valid-attr-value': ['aria-expanded-invalid', 'aria-broken-reference-'],
+	};
 	const results = Object.assign({}, C.results || {});
 	const urls = (C.urls || []).slice();
 	let running = false;
@@ -72,8 +96,21 @@
 			nodes: v.nodes.slice(0, 10).map((n) => ({
 				target: n.target.map((x) => (Array.isArray(x) ? x.join(' >>> ') : x)).join(' '),
 				html: redact(n.html),
+				why: whyOf(n),
 			})),
 		}));
+	}
+	// The reason axe-core gives for an element (most useful for checks it could not decide).
+	function whyOf(n) {
+		const c = [].concat(n.any || [], n.all || [], n.none || []).find((x) => x && x.message);
+		return c ? String(c.message).slice(0, 300) : '';
+	}
+	// True if axe-core already reports this enhancer finding, so it is not counted twice.
+	function inAxe(finding, violations, doc) {
+		const el = finding.node || (finding.id === 'html-lang-missing' ? doc.documentElement : null);
+		if (!el) return false;
+		return violations.some((v) => (SAME_PROBLEM[v.id] || []).some((id) => finding.id.indexOf(id) === 0)
+			&& v.nodes.some((n) => n.element && (n.element === el || (el.localName === 'img' && n.element.contains(el)))));
 	}
 
 	function loadFrame(url, vp) {
@@ -100,6 +137,67 @@
 		});
 	}
 
+	// HTTP status of the loaded page (browsers without responseStatus: ask the server again).
+	async function statusOf(frame) {
+		const nav = frame.contentWindow.performance.getEntriesByType('navigation')[0];
+		if (nav && nav.responseStatus) return nav.responseStatus;
+		const res = await fetch(frame.contentWindow.location.href, { credentials: 'same-origin' });
+		return res.status;
+	}
+	// Address without the scan parameter, hash and trailing slash, to compare requested and loaded pages.
+	function normalUrl(url) {
+		const u = new URL(url, location.href);
+		u.searchParams.delete(C.scanParam);
+		u.searchParams.sort();
+		let path = u.pathname;
+		try { path = decodeURIComponent(path); } catch (e) { /* keep encoded */ }
+		return u.origin + (path.replace(/\/+$/, '') || '/') + (u.searchParams.toString() ? '?' + u.searchParams.toString() : '');
+	}
+	// Never report on a login, error or other page under the name of the requested one.
+	async function verifyPage(frame, entry) {
+		const loaded = normalUrl(frame.contentWindow.location.href);
+		if (loaded !== normalUrl(entry.url)) throw new Error(fmt(t.redirected, loaded));
+		const status = await statusOf(frame);
+		const expected = entry.type === '404' ? status === 404 : status >= 200 && status < 300;
+		if (!expected) throw new Error(fmt(t.badStatus, status));
+	}
+
+	// Scroll through the page so lazy content loads, then wait until images, fonts and the DOM are quiet.
+	async function settle(frame) {
+		const win = frame.contentWindow;
+		const doc = frame.contentDocument;
+		const end = Date.now() + SETTLE_MAX;
+		let lastChange = Date.now();
+		const mo = new win.MutationObserver(() => { lastChange = Date.now(); });
+		mo.observe(doc.documentElement, { childList: true, subtree: true });
+		const go = (y) => win.scrollTo({ top: y, left: 0, behavior: 'instant' });
+		// Only the part of the frame inside the admin window counts as visible to lazy loaders.
+		const step = Math.max(200, Math.min(win.innerHeight, window.innerHeight) * 0.8);
+		try {
+			await sleep(500);
+			for (let y = 0; y < doc.documentElement.scrollHeight && Date.now() < end - 3000; y += step) {
+				go(y);
+				await sleep(100);
+			}
+			// In a short admin window the bottom of the frame is off screen: move it into view for the end of the page.
+			const hidden = frame.offsetHeight - window.innerHeight;
+			if (hidden > 0) {
+				go(doc.documentElement.scrollHeight);
+				frame.style.top = -hidden + 'px';
+				await sleep(300);
+				frame.style.top = '';
+			}
+			go(0);
+			const imagesReady = () => Array.from(doc.images).every((img) => img.complete || img.loading === 'lazy');
+			const fontsReady = () => !doc.fonts || doc.fonts.status === 'loaded';
+			while (Date.now() < end && !(Date.now() - lastChange >= 700 && imagesReady() && fontsReady())) await sleep(100);
+		} finally {
+			mo.disconnect();
+			go(0);
+		}
+		await sleep(300);
+	}
+
 	function injectAxe(frame) {
 		const win = frame.contentWindow;
 		if (win.axe) return Promise.resolve(win.axe);
@@ -113,28 +211,37 @@
 	}
 
 	async function scanOne(entry, vp) {
-		const result = { url: entry.url, label: entry.label, viewport: vp, before: [], after: null, manual: [], fixed: 0, enhancer: false };
+		const result = { url: entry.url, label: entry.label, viewport: vp, before: [], after: null, incomplete: [], manual: [], fixed: 0, enhancer: false, mode: 'fix' };
 		let frame = null;
 		try {
 			frame = await loadFrame(entry.url, vp);
-			await sleep(1500); // Let lazy content, sliders and AJAX settle.
+			await verifyPage(frame, entry);
+			await settle(frame);
 			const axe = await injectAxe(frame);
 			const doc = frame.contentDocument;
-			const opts = { runOnly: { type: 'tag', values: C.tags }, resultTypes: ['violations'] };
-			result.before = compact((await axe.run(doc, opts)).violations);
+			const opts = { runOnly: { type: 'tag', values: C.tags }, resultTypes: ['violations', 'incomplete'], elementRef: true };
+			let run = await axe.run(doc, opts);
+			result.before = compact(run.violations);
 			const AE = frame.contentWindow.AccessibilityEnhancer;
 			if (AE) {
 				result.enhancer = true;
-				if (!AE.active) AE.init({ mode: 'fix', debug: false });
-				await sleep(1000);
-				result.after = compact((await axe.run(doc, opts)).violations);
+				const siteConfig = frame.contentWindow.AccessibilityEnhancerConfig || {};
+				result.mode = siteConfig.mode === 'audit' ? 'audit' : 'fix';
+				// "Report only": visitors get the original markup, so there is no second measurement.
+				if (result.mode === 'fix') {
+					if (!AE.active) AE.init({ debug: false });
+					await sleep(1000);
+					run = await axe.run(doc, opts);
+					result.after = compact(run.violations);
+				}
 				result.fixed = AE.changes().length;
 				const pick = (i) => ({ id: i.id, severity: i.severity, message: i.message, element: i.element, snippet: i.snippet, recommendation: i.recommendation, wcag: i.wcag, applied: i.applied || '', review: !!i.review });
 				result.fixes = AE.changes().map(pick);
-				result.manual = AE.audit({ log: false }).issues.filter((i) => !i.fixed).map((i) => ({
+				result.manual = AE.audit({ log: false }).issues.filter((i) => !i.fixed && !inAxe(i, run.violations, doc)).map((i) => ({
 					id: i.id, severity: i.severity, message: i.message, element: i.element, snippet: i.snippet, recommendation: i.recommendation, wcag: i.wcag,
 				}));
 			}
+			result.incomplete = compact(run.incomplete);
 		} catch (e) {
 			result.error = e && e.message ? e.message : t.loadError;
 		} finally {
@@ -202,6 +309,17 @@
 		(r.manual || []).forEach((m) => list.push({ key: 'pk:' + m.id, severity: m.severity, title: m.message, wcag: (m.wcag || []).join(', '), count: 1, helpUrl: '', nodes: [{ html: m.snippet || m.element, target: m.element }], rec: m.recommendation }));
 		return list;
 	}
+	// Checks axe-core could not decide (for example text over an image). Not counted as problems.
+	const undecided = (r) => r.incomplete || [];
+	const fmtDate = (ts) => new Date(ts * 1000).toLocaleString();
+	const scanDate = (r) => (r.axe && r.axeAt) || r.scannedAt;
+	// Last automatic update. Results saved by older versions kept it in scannedAt.
+	const browsedDate = (r) => r.browsedAt || (r.axe && r.axeAt && r.scannedAt > r.axeAt ? r.scannedAt : 0);
+	function dateText(r) {
+		if (!r.axe) return (r.source === 'auto' ? t.sourceAuto : t.sourceScan) + ': ' + fmtDate(r.scannedAt);
+		return t.sourceScan + ': ' + fmtDate(scanDate(r)) + (browsedDate(r) ? ' · ' + t.lastBrowsed + ': ' + fmtDate(browsedDate(r)) : '');
+	}
+	const lastErrorText = (r) => (r.lastError ? fmt(t.lastScanFailed, fmtDate(r.lastErrorAt), r.lastError) : '');
 	function countsBy(list) {
 		const c = { critical: 0, serious: 0, moderate: 0, minor: 0 };
 		list.forEach((v) => { c[v.severity] = (c[v.severity] || 0) + v.count; });
@@ -214,6 +332,8 @@
 		const c = countsBy(remaining(r));
 		const parts = [badge('ok', fmt(t.nFixed, (r.fixes || []).length))];
 		IMPACTS.filter((i) => c[i]).forEach((i) => parts.push(badge(i, t[i] + ' ' + c[i])));
+		if (sum(undecided(r))) parts.push(badge('minor', fmt(t.nCheck, sum(undecided(r)))));
+		if (r.lastError) parts.push(h('br'), h('span', { class: 'pk-error', text: lastErrorText(r) }));
 		return h('span', {}, parts);
 	}
 
@@ -258,6 +378,7 @@
 			[t.autoFixed, fixes.length],
 			[t.toReview, fixes.filter((x) => x.f.review).length],
 			[t.needsWork, left.reduce((n, x) => n + x.v.count, 0)],
+			[t.checkTitle, list.reduce((n, r) => n + sum(undecided(r)), 0)],
 		];
 		resultsEl.appendChild(h('ul', { class: 'pk-cards' }, cards.map((c) => h('li', { class: 'pk-card' }, [h('span', { class: 'pk-card-num', text: String(c[1]) }), h('span', { text: c[0] })]))));
 
@@ -299,6 +420,25 @@
 		]));
 		resultsEl.appendChild(mRows.length ? table(t.manualHead, [t.rule, t.impact, t.wcag, t.pages, t.elements], mRows) : h('p', { text: t.noViolations }));
 
+		// 3. Checks axe-core could not decide.
+		const cg = {};
+		list.forEach((r) => undecided(r).forEach((v) => {
+			const g = cg[v.id] || (cg[v.id] = { v: v, count: 0, pages: new Set() });
+			g.count += v.count;
+			g.pages.add(r.url);
+		}));
+		const cRows = Object.keys(cg).map((k) => cg[k]).sort((a, b) => b.count - a.count).map((g) => h('tr', {}, [
+			h('td', {}, [h('strong', { text: g.v.help }), ' ', g.v.helpUrl ? h('a', { href: g.v.helpUrl, target: '_blank', rel: 'noopener', text: t.learnMore }) : null]),
+			h('td', { text: wcagOf(g.v.tags) }),
+			h('td', { text: String(g.pages.size) }),
+			h('td', { text: String(g.count) }),
+		]));
+		if (cRows.length) {
+			resultsEl.appendChild(h('h2', { text: t.checkTitle }));
+			resultsEl.appendChild(h('p', { class: 'pk-muted', text: t.checkIntro }));
+			resultsEl.appendChild(table(t.checkTitle, [t.rule, t.wcag, t.pages, t.elements], cRows));
+		}
+
 		resultsEl.appendChild(h('h2', { text: t.byPage }));
 		list.concat(errors).sort((a, b) => remaining(b).length - remaining(a).length).forEach((r) => resultsEl.appendChild(pageDetails(r)));
 	}
@@ -306,15 +446,16 @@
 	function pageDetails(r) {
 		const left = r.error ? [] : remaining(r);
 		const c = countsBy(left);
-		const date = new Date(r.scannedAt * 1000).toLocaleString();
 		const summary = h('summary', {}, [
 			h('strong', { text: r.label || r.url }), ' ',
 			r.error ? h('span', { class: 'pk-error', text: r.error })
 				: h('span', {}, [badge('ok', fmt(t.nFixed, (r.fixes || []).length))].concat(IMPACTS.filter((i) => c[i]).map((i) => badge(i, t[i] + ' ' + c[i])))),
-			h('span', { class: 'pk-muted', text: ' · ' + (r.source === 'auto' ? t.sourceAuto : t.sourceScan) + ' · ' + date }),
+			h('span', { class: 'pk-muted', text: ' · ' + dateText(r) }),
 		]);
 		const body = h('div', { class: 'pk-detail' }, [h('p', {}, [h('a', { href: r.url, target: '_blank', rel: 'noopener', text: r.url })])]);
 		if (!r.error) {
+			if (r.lastError) body.appendChild(h('p', { class: 'pk-error', text: lastErrorText(r) }));
+			if (r.mode === 'audit') body.appendChild(h('p', { class: 'pk-muted', text: t.reportOnly }));
 			if (!r.enhancer) body.appendChild(h('p', { class: 'pk-muted', text: t.enhancerOff }));
 			if (!r.axe) body.appendChild(h('p', { class: 'pk-muted', text: t.noAxeYet }));
 			if ((r.fixes || []).length) {
@@ -339,6 +480,13 @@
 			} else {
 				body.appendChild(h('p', { text: t.noViolations }));
 			}
+			if (undecided(r).length) {
+				body.appendChild(h('h3', { text: t.checkTitle }));
+				undecided(r).forEach((v) => body.appendChild(h('details', {}, [
+					h('summary', { text: v.help + ' (' + v.count + ')' }),
+					h('ul', { class: 'pk-manual' }, (v.nodes || []).map((n) => h('li', {}, [n.why ? h('span', { class: 'pk-rec', text: n.why }) : null, h('code', { text: n.html }), h('small', { class: 'pk-muted', text: n.target })]))),
+				])));
+			}
 		}
 		return h('details', { class: 'pk-page' }, [summary, body]);
 	}
@@ -350,16 +498,18 @@
 		Object.keys(results).forEach((k) => {
 			const r = results[k];
 			if (r.error) { rows.push([r.url, r.viewport, new Date(r.scannedAt * 1000).toISOString(), 'scan-error', '', '', '', '', r.error, '', '']); return; }
+			const when = new Date(scanDate(r) * 1000).toISOString();
 			const ids = {};
 			(r.before || []).concat(current(r)).forEach((v) => { ids[v.id] = v; });
 			Object.keys(ids).forEach((id) => {
 				const b = (r.before || []).find((v) => v.id === id);
 				const n = current(r).find((v) => v.id === id);
 				const v = ids[id];
-				rows.push([r.url, r.viewport, new Date(r.scannedAt * 1000).toISOString(), id, v.impact, wcagOf(v.tags), b ? b.count : 0, n ? n.count : 0, n ? 'needs fix' : 'fixed by enhancement layer', v.help, v.helpUrl]);
+				rows.push([r.url, r.viewport, when, id, v.impact, wcagOf(v.tags), b ? b.count : 0, n ? n.count : 0, n ? 'needs fix' : 'fixed by enhancement layer', v.help, v.helpUrl]);
 			});
-			(r.fixes || []).forEach((m) => rows.push([r.url, r.viewport, new Date(r.scannedAt * 1000).toISOString(), m.id, m.severity, (m.wcag || []).join(' '), '', '', m.review ? 'fixed automatically - review' : 'fixed automatically', m.message + (m.applied ? ' | ' + m.applied : ''), '']));
-			(r.manual || []).forEach((m) => rows.push([r.url, r.viewport, new Date(r.scannedAt * 1000).toISOString(), m.id, m.severity, (m.wcag || []).join(' '), '', '', 'manual', m.message, '']));
+			undecided(r).forEach((v) => rows.push([r.url, r.viewport, when, v.id, v.impact, wcagOf(v.tags), '', v.count, 'needs manual check', v.help, v.helpUrl]));
+			(r.fixes || []).forEach((m) => rows.push([r.url, r.viewport, when, m.id, m.severity, (m.wcag || []).join(' '), '', '', m.review ? 'fixed automatically - review' : 'fixed automatically', m.message + (m.applied ? ' | ' + m.applied : ''), '']));
+			(r.manual || []).forEach((m) => rows.push([r.url, r.viewport, when, m.id, m.severity, (m.wcag || []).join(' '), '', '', 'manual', m.message, '']));
 		});
 		// Prefix cells that spreadsheets would treat as formulas.
 		const cell = (v) => { let s = String(v == null ? '' : v); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"'; };
