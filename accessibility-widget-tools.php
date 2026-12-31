@@ -3,7 +3,7 @@
  * Plugin Name:       Accessibility Widget and Tools
  * Plugin URI:        https://www.paktolus.com/
  * Description:       Accessibility widget and tools by Paktolus: visitor preferences widget (text size, spacing, contrast, reading aids, text to speech), automatic markup fixes (labels, alt text, ARIA, keyboard and focus support) and a site-wide accessibility report.
- * Version:           1.1.0
+ * Version:           1.1.1
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            Paktolus
@@ -18,7 +18,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'PK_A11Y_VERSION', '1.1.0' );
+define( 'PK_A11Y_VERSION', '1.1.1' );
 define( 'PK_A11Y_FILE', __FILE__ );
 define( 'PK_A11Y_PATH', plugin_dir_path( __FILE__ ) );
 define( 'PK_A11Y_URL', plugin_dir_url( __FILE__ ) );
