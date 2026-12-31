@@ -36,6 +36,8 @@ class PK_A11y_Scanner {
 		// Front end, when the scanner loads a page: no admin bar, enhancer waits to be started by the scanner.
 		add_filter( 'show_admin_bar', array( __CLASS__, 'hide_admin_bar' ) );
 		add_filter( 'pk_a11y_dom_config', array( __CLASS__, 'scan_dom_config' ) );
+		// The visitor widget would apply the administrator's own saved preferences (contrast, text size) to the scan.
+		add_filter( 'pk_a11y_should_load', array( __CLASS__, 'hide_widget' ), PHP_INT_MAX );
 	}
 
 	/**
@@ -59,7 +61,19 @@ class PK_A11y_Scanner {
 	}
 
 	/**
+	 * Keep the visitor widget and its saved preferences out of scan frames.
+	 *
+	 * @param bool $load Whether to load the widget.
+	 * @return bool
+	 */
+	public static function hide_widget( $load ) {
+		return self::is_scan_request() ? false : $load;
+	}
+
+	/**
 	 * In scan frames the scanner starts the enhancer itself, after measuring the original markup.
+	 *
+	 * The site's own mode ("Fix and report" or "Report only") is kept, so results match what visitors get.
 	 *
 	 * @param array $config Enhancer config.
 	 * @return array
@@ -68,7 +82,6 @@ class PK_A11y_Scanner {
 		if ( self::is_scan_request() ) {
 			$config['autoInit'] = false;
 			$config['debug']    = false;
-			$config['mode']     = 'fix';
 		}
 		return $config;
 	}
@@ -264,6 +277,18 @@ class PK_A11y_Scanner {
 			'confirmClear'   => __( 'Delete all saved scan results?', 'paktolus-accessibility' ),
 			'cleared'        => __( 'Saved results deleted.', 'paktolus-accessibility' ),
 			'loadError'      => __( 'The page could not be loaded for scanning (timeout, or the site forbids being shown in a frame).', 'paktolus-accessibility' ),
+			/* translators: %s: address of the page that was loaded instead. */
+			'redirected'     => __( 'Not scanned: the address leads to another page (%s).', 'paktolus-accessibility' ),
+			/* translators: %s: HTTP status code. */
+			'badStatus'      => __( 'Not scanned: unexpected server response (HTTP status %s).', 'paktolus-accessibility' ),
+			/* translators: 1: date, 2: error message. */
+			'lastScanFailed' => __( 'The scan on %1$s failed, so older results are shown. %2$s', 'paktolus-accessibility' ),
+			'lastBrowsed'    => __( 'Last browsed', 'paktolus-accessibility' ),
+			'checkTitle'     => __( 'Needs manual check', 'paktolus-accessibility' ),
+			'checkIntro'     => __( 'The checker could not decide these automatically, for example text over an image or gradient. They may or may not be problems: check them by eye.', 'paktolus-accessibility' ),
+			/* translators: %s: number of elements. */
+			'nCheck'         => __( '%s to check', 'paktolus-accessibility' ),
+			'reportOnly'     => __( 'Markup enhancements are set to "Report only", so nothing was fixed on this page.', 'paktolus-accessibility' ),
 			'saveError'      => __( 'The result could not be saved.', 'paktolus-accessibility' ),
 			'axeError'       => __( 'The accessibility checker (axe-core) could not be loaded into the page.', 'paktolus-accessibility' ),
 			'invalidUrl'     => __( 'Only addresses on this website can be scanned.', 'paktolus-accessibility' ),
@@ -389,11 +414,13 @@ class PK_A11y_Scanner {
 		}
 
 		$res['source'] = 'scan';
-		$res['axe']    = true;
-		$res['axeAt']  = $res['scannedAt'];
-		$key           = self::store( $res );
+		$res['axe']    = '' === $res['error'];
+		if ( $res['axe'] ) {
+			$res['axeAt'] = $res['scannedAt'];
+		}
+		$key = self::store( $res );
 
-		wp_send_json_success( array( 'key' => $key, 'result' => $res ) );
+		wp_send_json_success( array( 'key' => $key, 'result' => self::results()[ $key ] ?? $res ) );
 	}
 
 	/**
@@ -416,7 +443,11 @@ class PK_A11y_Scanner {
 	}
 
 	/**
-	 * Save a result. An automatic report keeps the axe-core results of an earlier full scan of that page.
+	 * Save a result.
+	 *
+	 * An automatic report never changes an earlier full scan of that page, it only records the visit:
+	 * mixing new findings with old axe-core results would make the old ones look current.
+	 * A failed scan keeps the last good result and records the error next to it.
 	 *
 	 * @param array $res Sanitized result.
 	 * @return string Key.
@@ -424,11 +455,16 @@ class PK_A11y_Scanner {
 	private static function store( array $res ) {
 		$all = self::results();
 		$key = $res['viewport'] . '|' . $res['url'];
-		if ( 'auto' === $res['source'] && isset( $all[ $key ] ) && ! empty( $all[ $key ]['axe'] ) ) {
-			$res['before']    = $all[ $key ]['before'];
-			$res['after']     = $all[ $key ]['after'];
-			$res['axe']       = true;
-			$res['axeAt']     = $all[ $key ]['axeAt'] ?? $all[ $key ]['scannedAt'];
+		$old = $all[ $key ] ?? null;
+		if ( is_array( $old ) && empty( $old['error'] ) ) {
+			if ( '' !== $res['error'] ) {
+				$old['lastError']   = $res['error'];
+				$old['lastErrorAt'] = $res['scannedAt'];
+				$res                = $old;
+			} elseif ( 'auto' === $res['source'] && ! empty( $old['axe'] ) ) {
+				$old['browsedAt'] = $res['scannedAt'];
+				$res              = $old;
+			}
 		}
 		unset( $all[ $key ] );
 		$all[ $key ] = $res;
@@ -492,6 +528,7 @@ class PK_A11y_Scanner {
 						$nodes[] = array(
 							'target' => $code( $n['target'] ?? '', 300 ),
 							'html'   => $code( $n['html'] ?? '', 300 ),
+							'why'    => $text( $n['why'] ?? '', 300 ),
 						);
 					}
 				}
@@ -543,6 +580,8 @@ class PK_A11y_Scanner {
 			'fixed'     => max( 0, (int) ( $d['fixed'] ?? 0 ) ),
 			'before'    => $violations( $d['before'] ?? array() ),
 			'after'     => isset( $d['after'] ) && is_array( $d['after'] ) ? $violations( $d['after'] ) : null,
+			'incomplete' => $violations( $d['incomplete'] ?? array() ),
+			'mode'      => ( $d['mode'] ?? '' ) === 'audit' ? 'audit' : 'fix',
 			'manual'    => $manual,
 			'fixes'     => $issues( $d['fixes'] ?? array() ),
 			'source'    => 'scan',
