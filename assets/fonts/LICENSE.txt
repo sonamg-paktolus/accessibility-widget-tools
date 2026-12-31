@@ -1,0 +1,2 @@
+OpenDyslexic by Abelardo Gonzalez (https://opendyslexic.org), from the open-dyslexic npm package v1.0.3.
+Based on Bitstream Vera Sans; distributed under the Bitstream Vera license, which allows copying and redistribution.
